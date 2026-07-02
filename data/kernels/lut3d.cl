@@ -21,14 +21,14 @@
 
 kernel void
 lut3d_tetrahedral(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-           global float *clut, const int level)
+           global float *clut, const int level, const int scene_referred)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
 
-  const float4 input = clip4(Areadpixel(in, x, y));
+  const float4 input = scene_referred ? Areadpixel(in, x, y) : clip4(Areadpixel(in, x, y));
   float4 output = dt_lut3d_tetrahedral(input, clut, level);
   output.w = input.w;
   write_imagef(out, (int2)(x, y), output);
@@ -36,7 +36,7 @@ lut3d_tetrahedral(read_only image2d_t in, write_only image2d_t out, const int wi
 
 kernel void
 lut3d_trilinear(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-           global float *clut, const uint level)
+           global float *clut, const uint level, const int scene_referred)
 {
   int4 rgbi = (int4)(0);
   float4 rgbd = (float4)(0.0f);
@@ -48,7 +48,7 @@ lut3d_trilinear(read_only image2d_t in, write_only image2d_t out, const int widt
 
   if(x >= width || y >= height) return;
 
-  float4 input = clip4(Areadpixel(in, x, y));
+  float4 input = scene_referred ? Areadpixel(in, x, y) : clip4(Areadpixel(in, x, y));
   float4 output = (float4)(0.0f);
 
   rgbd = input * (float)(level - 1);
@@ -92,7 +92,7 @@ lut3d_trilinear(read_only image2d_t in, write_only image2d_t out, const int widt
 
 kernel void
 lut3d_pyramid(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-           global float *clut, const uint level)
+           global float *clut, const uint level, const int scene_referred)
 {
   int4 rgbi = (int4)(0);
   float4 rgbd = (float4)(0.0f);
@@ -102,7 +102,7 @@ lut3d_pyramid(read_only image2d_t in, write_only image2d_t out, const int width,
 
   if(x >= width || y >= height) return;
 
-  float4 input = clip4(Areadpixel(in, x, y));
+  float4 input = scene_referred ? Areadpixel(in, x, y) : clip4(Areadpixel(in, x, y));
   float4 output = (float4)(0.0f);
 
   rgbd = input * (float)(level - 1);
