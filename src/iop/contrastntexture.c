@@ -384,6 +384,9 @@ int legacy_params(dt_iop_module_t *self,
 // short axis.
 #define CT_MIN_SPAN 2.0
 #define CT_MIN_BANDS 4
+// sigma of the base level's filter per pixel of picked texture wavelength,
+// sqrt(ln 4 / 2) / pi: see _detail_level_for_wavelength()
+#define CT_SIGMA_PER_WAVELENGTH 0.265
 
 // the rectangle an area picker asked us to measure, inside the single-channel
 // luminance buffer process() has already built for its own use.
@@ -935,6 +938,27 @@ static double _measure_detail_scale(const _ct_region_t *const region)
   return _fit_texture_scale(sigmas, energies, weights, nbands);
 }
 
+// the base detail level for a texture of the given wavelength, unclamped.
+// frame_size is the long edge of the frame the wavelength was measured on, in
+// the same pixels, so only their ratio matters and a preview measurement
+// carries over to full resolution unchanged.
+//
+// the base level filters with sigma = SIZE_TO_SIGMA * frame_size * 2^-level,
+// and since process() runs the pyramid fine to coarse, the base layer ends up
+// blurred by sqrt(4/3) times that. the level has to take the texture out of
+// the base while leaving structure an octave coarser in it. for a gaussian
+// the boost of the one minus that of the other, exp(-c / 4) - exp(-c) with
+// c = 2 pi^2 * 4/3 * (sigma / L)^2, peaks at sigma = L * sqrt(ln 4 / 2) / pi.
+// on the module's own filter the optimum moves from 0.22 L for faint texture
+// to 0.31 L for 0.4 EV rms texture or a halo control of +3, and this sigma
+// stays within 4% of the best separation over that range. it leaves 13-31%
+// of the texture in the base and 54-65% of the structure an octave coarser.
+static double _detail_level_for_wavelength(const double wavelength,
+                                           const double frame_size)
+{
+  return log2(SIZE_TO_SIGMA * frame_size / (CT_SIGMA_PER_WAVELENGTH * wavelength));
+}
+
 // Compute the greyscale log luminance from linear rgb input
 __DT_CLONE_TARGETS__
 static inline void compute_luminance(const float *const restrict linear_rgb,
@@ -1155,25 +1179,14 @@ static void _auto_detail_level(dt_iop_module_t *self,
   float level = 0.0f;
   if(wavelength > 0.0)
   {
-    // invert what modify_roi_in() does with the parameter: the base pyramid
-    // level's detail size is max_size * roi->scale * 2^-base_detail_level
-    // pixels, and its gaussian has sigma = SIZE_TO_SIGMA times that. the
-    // filter that takes a texture of wavelength L out of the base layer, and
-    // so hands all of it to the high pass, has sigma = L / 2: it passes that
-    // frequency at exp(-pi^2 / 2), under one percent. that is also the filter
-    // the measurement was calibrated against, before the v3 change of
-    // SIZE_TO_SIGMA that legacy_params() compensates the same way. so
-    //   SIZE_TO_SIGMA * max_size * scale * 2^-level = L / 2
-    //   level = log2(2 * SIZE_TO_SIGMA * max_size * scale / L)
-    //
-    // the scale factor cancels the fact that this was measured on the preview:
-    // what comes out is a fraction of the frame and is carried unchanged to
-    // full resolution. what does not cancel is that the preview cannot resolve
-    // texture finer than a few of its own pixels, which is what bounds the
-    // fine end of the answer. the slider's own range is applied on commit.
+    // modify_roi_in() sizes the pyramid off max_size * roi->scale, the frame
+    // in the pixels the wavelength was measured in. what the preview cannot
+    // resolve is texture finer than a few of its own pixels, which is what
+    // bounds the fine end of the answer. the slider's own range is applied
+    // on commit.
     const double max_size = MAX(piece->iwidth, piece->iheight);
     const double scale = fmax((double)roi_in->scale, 1e-6);
-    level = (float)CLAMP(log2(2.0 * SIZE_TO_SIGMA * max_size * scale / wavelength), 1.0, 15.0);
+    level = (float)CLAMP(_detail_level_for_wavelength(wavelength, max_size * scale), 1.0, 15.0);
     result = CT_AUTO_MEASURED;
   }
 
