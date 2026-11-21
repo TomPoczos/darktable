@@ -368,6 +368,11 @@ int legacy_params(dt_iop_module_t *self,
 // height, scanned over 2^-CT_FIT_RATIO_FLOOR .. 2^(STEPS - FLOOR)
 #define CT_FIT_RATIO_STEPS 16
 #define CT_FIT_RATIO_FLOOR 12.0
+// and its third: how many hump shapes, from smoothed noise to a single
+// wavelength, and what a narrower one has to improve the residual by to be
+// believed. see _fit_texture_scale()
+#define CT_FIT_SHAPES 7
+#define CT_FIT_SHAPE_COST 2.0
 // rungs this far below the peak are left out of the fit: it is the lowest
 // floor the model can put under its hump, so no candidate comes near them
 #define CT_ENERGY_FLOOR exp2(-CT_FIT_RATIO_FLOOR)
@@ -634,11 +639,26 @@ static void _decimate2_interior(const float *const restrict src,
 // instead, which is precisely what the gamma = 1 normalization was chosen to
 // arrange.
 //
-// that leaves three parameters: the hump's size tau, its height, and the floor
-// under it. only the first two of the three matter to the answer, and in log
-// energy the height is a pure vertical offset, solved in closed form by a mean.
-// so scan tau and the floor-to-height ratio over a grid and take the pair with
-// the smallest residual.
+// smoothed noise still holds every frequency below its size, and that is what
+// makes its hump fall as slowly as 1/t. a band-limited texture (a grating, a
+// weave, a regular pattern of leaves) has nothing below its size, so its
+// curve falls off a cliff past the peak, and the slow hump can only follow
+// that cliff by moving finer: it read a 16 px grating as 10 px and an 8 px one
+// at the bottom of the grid. so the hump is one of a family. read as a
+// distribution of k^2, the smoothed noise's spectrum is exponential with mean
+// 1 / tau; a gamma distribution of the same mean and shape nu gives
+//
+//   t^2 / (1 + t / (nu tau))^(nu + 2),
+//
+// which is the smoothed noise at nu = 1 and t^2 exp(-t / tau), a single
+// wavelength, as nu grows without bound. every member peaks at t = 2 tau, so
+// the wavelength a fit stands for does not depend on which member it chose.
+//
+// that leaves four parameters: the hump's size tau, its shape nu, its height,
+// and the floor under it. only the first one matters to the answer, and in log
+// energy the height is a pure vertical offset, solved in closed form by a
+// mean. so scan the other three over a grid and take the triple with the
+// smallest residual.
 //
 // the rungs are not equally trustworthy -- one measured on the last, nearly
 // exhausted level of a small area rests on a handful of independent samples
@@ -682,57 +702,81 @@ static double _fit_texture_scale(const double *const restrict sigmas,
   // candidate texture sizes: from half the finest rung to the coarsest one.
   // the top of that range puts the hump's peak just past the end of the
   // ladder, which is as far as the rising flank alone can honestly be pushed.
+  // the rising flank is t^2 for every shape, though, so a narrower one is only
+  // offered where half an octave of its falling flank is on the ladder: past
+  // that it could only latch onto the uptick the last, sparsely sampled rungs
+  // of a 1/f background often show, and a 2 px texture on a preview read as
+  // 270 px that way.
   const double lo = sigmas[0] * 0.5;
   const double hi = sigmas[nbands - 1];
+  const double hi_narrow = sigmas[nbands - 1] * 0.5;
   const int steps = MAX((int)(CT_FIT_STEPS_PER_OCTAVE * log2(hi / lo)), 1);
 
-  double best_residual = DBL_MAX;
-  double best_sigma_t = 0.0;
+  // the best fit of the smoothed noise, and of any narrower shape
+  double best_residual[2] = { DBL_MAX, DBL_MAX };
+  double best_sigma_t[2] = { 0.0, 0.0 };
 
-  for(int q = 0; q <= steps; q++)
+  for(int v = 0; v < CT_FIT_SHAPES; v++)
   {
-    const double sigma_t = lo * exp2((double)q / CT_FIT_STEPS_PER_OCTAVE);
-    const double tau = sigma_t * sigma_t;
+    // nu = 1, 2, 4 ... and, last, nu = 0 for the single wavelength
+    const double nu = v < CT_FIT_SHAPES - 1 ? exp2((double)v) : 0.0;
+    const int narrow = v > 0;
 
-    double shape[CT_MAX_BANDS];
-    for(int i = 0; i < nbands; i++)
+    for(int q = 0; q <= steps; q++)
     {
-      const double t = sigmas[i] * sigmas[i];
-      const double d = t + tau;
-      // the hump, scaled to unit height so that the ratio scanned below is
-      // directly the floor's height as a fraction of the hump's
-      shape[i] = 6.75 * tau * t * t / (d * d * d);
-    }
+      const double sigma_t = lo * exp2((double)q / CT_FIT_STEPS_PER_OCTAVE);
+      if(narrow && sigma_t > hi_narrow) break;
+      const double tau = sigma_t * sigma_t;
 
-    for(int m = 0; m <= CT_FIT_RATIO_STEPS; m++)
-    {
-      const double ratio = exp2((double)m - CT_FIT_RATIO_FLOOR);
-
-      double model[CT_MAX_BANDS];
-      double offset = 0.0;
+      double shape[CT_MAX_BANDS];
       for(int i = 0; i < nbands; i++)
       {
-        model[i] = log(shape[i] + ratio);
-        offset += w[i] * (y[i] - model[i]);
-      }
-      offset /= n;  // the hump's height, in closed form
-
-      double residual = 0.0;
-      for(int i = 0; i < nbands; i++)
-      {
-        const double d = y[i] - model[i] - offset;
-        residual += w[i] * d * d;
+        // the hump, scaled to unit height so that the ratio scanned below is
+        // directly the floor's height as a fraction of the hump's
+        const double x = sigmas[i] * sigmas[i] / tau;
+        const double fall = nu > 0.0
+          ? (nu + 2.0) * (log1p(x / nu) - log1p(2.0 / nu))
+          : x - 2.0;
+        shape[i] = exp(2.0 * log(0.5 * x) - fall);
       }
 
-      if(residual < best_residual)
+      for(int m = 0; m <= CT_FIT_RATIO_STEPS; m++)
       {
-        best_residual = residual;
-        best_sigma_t = sigma_t;
+        const double ratio = exp2((double)m - CT_FIT_RATIO_FLOOR);
+
+        double model[CT_MAX_BANDS];
+        double offset = 0.0;
+        for(int i = 0; i < nbands; i++)
+        {
+          model[i] = log(shape[i] + ratio);
+          offset += w[i] * (y[i] - model[i]);
+        }
+        offset /= n;  // the hump's height, in closed form
+
+        double residual = 0.0;
+        for(int i = 0; i < nbands; i++)
+        {
+          const double d = y[i] - model[i] - offset;
+          residual += w[i] * d * d;
+        }
+
+        if(residual < best_residual[narrow])
+        {
+          best_residual[narrow] = residual;
+          best_sigma_t[narrow] = sigma_t;
+        }
       }
     }
   }
 
-  if(best_sigma_t <= 0.0) return 0.0;
+  // a model with one more parameter always fits a little better, and on the
+  // ragged ladder of a 1/f background the narrow shapes win by half a unit
+  // for no reason but that. the weights make the residual a chi-square, so
+  // charge the shape what an information criterion charges a parameter. a
+  // grating clears that by hundreds.
+  const int narrow = best_residual[1] + CT_FIT_SHAPE_COST < best_residual[0];
+
+  if(best_sigma_t[narrow] <= 0.0) return 0.0;
 
   // note what happens when the area is self-similar -- dry grass, sand, plain
   // sensor noise -- and has no one size at all: the ladder comes out flat, no
@@ -747,7 +791,7 @@ static double _fit_texture_scale(const double *const restrict sigmas,
   // normalized Laplacian of a sinusoid of wavelength L peaks at
   // sigma = L / (pi * sqrt(2)) -- so the wavelength this stands for is simply
   // 2 * pi * sigma_t.
-  return 2.0 * M_PI * best_sigma_t;
+  return 2.0 * M_PI * best_sigma_t[narrow];
 }
 
 // returns the dominant texture wavelength over the region, in pixels of the

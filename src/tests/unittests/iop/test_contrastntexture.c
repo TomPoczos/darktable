@@ -82,6 +82,63 @@ static void _plaid(float *const v, const int size, const double wavelength, cons
   _normalize(v, (size_t)size * size, rms);
 }
 
+// one grating, off axis so that it does not line up with the pixel grid
+static void _grating(float *const v, const int size, const double wavelength, const double rms)
+{
+  for(int j = 0; j < size; j++)
+    for(int i = 0; i < size; i++)
+      v[(size_t)j * size + i] =
+        (float)sin(2.0 * M_PI * (i * cos(0.13) + j * sin(0.13)) / wavelength);
+  _normalize(v, (size_t)size * size, rms);
+}
+
+// white noise of the given rms, added to v
+static void _add_noise(float *const v, const size_t n, const double rms)
+{
+  for(size_t k = 0; k < n; k++)
+    v[k] += (float)(rms * sqrt(-2.0 * log(_uniform())) * cos(2.0 * M_PI * _uniform()));
+}
+
+// a 1/f amplitude field, the spectrum of most of a natural picture, added to v:
+// sinusoids of equal amplitude at log-uniform frequencies put the same power
+// into every octave. each row is a rotation, so only its start needs sin()
+static void _add_pink(float *const v, const int size, const double rms)
+{
+  const size_t n = (size_t)size * size;
+  float *const f = dt_alloc_align_float(n);
+  assert_non_null(f);
+  memset(f, 0, n * sizeof(float));
+  for(int c = 0; c < 256; c++)
+  {
+    const double freq = exp(log(1.0 / size) + _uniform() * log(size / 2.5));
+    const double th = 2.0 * M_PI * _uniform();
+    const double ph = 2.0 * M_PI * _uniform();
+    const double kx = 2.0 * M_PI * freq * cos(th), ky = 2.0 * M_PI * freq * sin(th);
+    const double cr = cos(kx), sr = sin(kx);
+    for(int j = 0; j < size; j++)
+    {
+      double s = sin(ky * j + ph), co = cos(ky * j + ph);
+      for(int i = 0; i < size; i++)
+      {
+        f[(size_t)j * size + i] += (float)s;
+        const double s2 = s * cr + co * sr;
+        co = co * cr - s * sr;
+        s = s2;
+      }
+    }
+  }
+  _normalize(f, n, rms);
+  for(size_t k = 0; k < n; k++) v[k] += f[k];
+  dt_free_align(f);
+}
+
+static double _measure_all(const float *const v)
+{
+  const _ct_region_t region = { .lum = v, .stride = SIZE, .x0 = 0, .y0 = 0,
+                                .width = SIZE, .height = SIZE };
+  return _measure_detail_scale(&region);
+}
+
 // the base layer process() leaves under a log luminance field v, interior only.
 // with every gain at 1 the band weights add up to 1, so log2(out / in) is the
 // whole detail and the base is the log luminance minus that
@@ -176,6 +233,67 @@ static void test_measures_model_texture(void **state)
   dt_free_align(noise);
 }
 
+static void test_measures_gratings(void **state)
+{
+  // a grating has nothing above its own size, which the smoothed noise model
+  // cannot follow: a 16 px one used to read as 4.2 px. a grating is also what
+  // a plaid or a woven fabric is made of
+  const size_t n = (size_t)SIZE * SIZE;
+  float *const v = dt_alloc_align_float(n);
+  assert_non_null(v);
+  _rng_state = 0x2545f4914f6cdd1dull;
+
+  const double wavelengths[] = { 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0 };
+  for(int k = 0; k < (int)(sizeof(wavelengths) / sizeof(wavelengths[0])); k++)
+  {
+    _grating(v, SIZE, wavelengths[k], 0.15);
+    const double measured = _measure_all(v);
+    assert_true(fabs(log2(measured / wavelengths[k])) < 0.3);
+  }
+
+  // with a little sensor noise on top, and on a natural 1/f background
+  for(double wavelength = 16.0; wavelength <= 32.0; wavelength *= 2.0)
+  {
+    _grating(v, SIZE, wavelength, 0.15);
+    _add_noise(v, n, 0.05);
+    assert_true(fabs(log2(_measure_all(v) / wavelength)) < 0.3);
+
+    _grating(v, SIZE, wavelength, 0.15);
+    _add_pink(v, SIZE, 0.5);
+    assert_true(fabs(log2(_measure_all(v) / wavelength)) < 0.3);
+  }
+
+  dt_free_align(v);
+}
+
+static void test_self_similar_stays_fine(void **state)
+{
+  // a self-similar area has no size of its own, its ladder is flat, and the
+  // fit has to settle at the finest size it can report
+  const double sigmas[] = { 1.35, 1.70, 2.14, 2.69, 3.39, 4.28, 5.39, 6.79,
+                            8.55, 10.78, 13.58, 17.11, 21.55, 27.15, 34.21, 43.10 };
+  double flat[16], flat_weights[16];
+  for(int i = 0; i < 16; i++)
+  {
+    flat[i] = 1e-3;
+    flat_weights[i] = 44.0;
+  }
+  assert_float_equal(_fit_texture_scale(sigmas, flat, flat_weights, 16),
+                     M_PI * sigmas[0], 1e-9);
+
+  // the ladder a 4x preview of a 2 px texture on a 1/f background measured:
+  // flat, then rising over the last two, sparsely sampled rungs. the narrow
+  // shapes explain that uptick slightly better than the smoothed noise does,
+  // and fitted without restraint it read as 249 px
+  const double energies[] = { 9.071e-4, 9.282e-4, 9.558e-4, 9.631e-4, 9.640e-4, 9.509e-4,
+                              9.288e-4, 8.917e-4, 8.760e-4, 7.947e-4, 7.768e-4, 7.513e-4,
+                              8.146e-4, 9.495e-4, 1.542e-3, 1.716e-3 };
+  const double weights[] = { 44.4, 44.4, 44.3, 44.3, 44.2, 44.0, 43.6, 43.1,
+                             42.1, 39.6, 35.6, 29.2, 25.9, 15.7, 5.4, 4.6 };
+  const double fitted = _fit_texture_scale(sigmas, energies, weights, 16);
+  assert_true(fitted > 0.0 && fitted < 16.0);
+}
+
 static void test_level_separates_texture_from_coarser(void **state)
 {
   // the picker promises to boost the texture and nothing coarser. at the level
@@ -207,6 +325,8 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_level_carries_across_scales),
     cmocka_unit_test(test_measures_model_texture),
+    cmocka_unit_test(test_measures_gratings),
+    cmocka_unit_test(test_self_similar_stays_fine),
     cmocka_unit_test(test_level_separates_texture_from_coarser),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
