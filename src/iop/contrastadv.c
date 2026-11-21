@@ -2600,16 +2600,22 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 // the presets and every pick are projected against it, so scaling it moves
 // all of them.
 //
-// The bands themselves do inherit part of that factor: fast_eigf_surface_blur
-// takes its local mean and variance with dt_gaussian_blur (eigf.h:155-157),
-// the Deriche smoother the ladder's rung labels are corrected for. Measured
-// through _decompose_and_accumulate on low-amplitude sinusoids, every band
-// but the two finest surviving ones (where modify_roi_in's pixel term pulls
-// the other way) responds 0.12-0.18 octave coarser (energy centroid, beta
-// 2.6) than the gaussian H_k this sigma models, at preview and export scale
-// alike; an octave-wide Deriche DoG peaks at 1.15x the gaussian one's sigma.
-// Their peak height, 0.39 against 0.47, is what _compute_band_calibration
-// absorbs; the position it does not.
+// The bands do not respond exactly as the gaussian H_k on this sigma: both
+// filters, eigf and the log-domain one, smooth with dt_gaussian_blur, the
+// Deriche smoother the ladder's rung labels are corrected for, and its
+// octave band peaks 0.20 octave coarser and 17% lower, with a broader
+// shape. Measured through _decompose_and_accumulate on sinusoids, that
+// moves a band's energy centroid on a beta 2.6 spectrum 0.12-0.18 octave
+// coarser, but its amplitude centroid, which is what _project_to_bands'
+// least squares weighs, by no more than 0.05 octave. Neither a sigma
+// factor nor the exact Deriche transfer improves what the projection
+// delivers: against the bands as measured at export, scaling this sigma by
+// 1.15 writes default and preset gains 1.7-6.5x further from what an exact
+// model would, and the Deriche transfer does 2-5% better on three of the
+// five curves and 3-5% worse on two. What error is left comes from
+// modify_roi_in's pixel term, the smoothness penalty and the gain clamps.
+// On linear content, beta 2.0-3.2 power-law fields, the calibration reads
+// 0.94-1.08, so the height difference is not what it corrects either.
 static void _ct_band_sigma(float *const restrict sigma, const float scale_shift)
 {
   int idx = 0;
