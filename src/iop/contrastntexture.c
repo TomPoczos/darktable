@@ -368,9 +368,9 @@ int legacy_params(dt_iop_module_t *self,
 // height, scanned over 2^-CT_FIT_RATIO_FLOOR .. 2^(STEPS - FLOOR)
 #define CT_FIT_RATIO_STEPS 16
 #define CT_FIT_RATIO_FLOOR 12.0
-// rungs this far below the peak are noise, and in log space they would
-// otherwise dominate the residual
-#define CT_ENERGY_FLOOR 1e-6
+// rungs this far below the peak are left out of the fit: it is the lowest
+// floor the model can put under its hump, so no candidate comes near them
+#define CT_ENERGY_FLOOR exp2(-CT_FIT_RATIO_FLOOR)
 // how far an idealized hump is expected to sit from a real texture's ladder,
 // as a fraction. it is the floor under every rung's error bar: past a couple
 // of hundred independent samples a rung stops getting more trustworthy, so
@@ -656,22 +656,28 @@ static double _fit_texture_scale(const double *const restrict sigmas,
      || sigmas[nbands - 1] < CT_MIN_SPAN * sigmas[0] * (1.0 - 1e-9))
     return 0.0;
 
-  double n = 0.0, peak_e = 0.0;
+  double peak_e = 0.0;
   for(int i = 0; i < nbands; i++)
-  {
-    n += weights[i];
     peak_e = fmax(peak_e, energies[i]);
-  }
 
   // nothing there at any scale: a blank sky, a blown highlight, a black frame
   if(peak_e <= CT_FLAT_ENERGY) return 0.0;
 
-  // a rung that has fallen this far below the peak carries no information
-  // about anything except its own rounding error, and in log space it would
-  // otherwise dominate the residual outright.
-  double y[CT_MAX_BANDS];
+  // a rung that has fallen this far below the peak is left out rather than
+  // clipped. a band-limited texture (a grating, a woven fabric) empties every
+  // rung above its own size, and clipped to a floor no candidate can reach,
+  // those rungs dominated the log residual: the seven of a 16 px grating
+  // dragged the fit down to the finest size the grid has. the clipped value
+  // only keeps the log finite.
+  double y[CT_MAX_BANDS], w[CT_MAX_BANDS];
+  double n = 0.0;
   for(int i = 0; i < nbands; i++)
+  {
+    const gboolean empty = energies[i] < peak_e * CT_ENERGY_FLOOR;
     y[i] = log(fmax(energies[i], peak_e * CT_ENERGY_FLOOR));
+    w[i] = empty ? 0.0 : weights[i];
+    n += w[i];
+  }
 
   // candidate texture sizes: from half the finest rung to the coarsest one.
   // the top of that range puts the hump's peak just past the end of the
@@ -707,7 +713,7 @@ static double _fit_texture_scale(const double *const restrict sigmas,
       for(int i = 0; i < nbands; i++)
       {
         model[i] = log(shape[i] + ratio);
-        offset += weights[i] * (y[i] - model[i]);
+        offset += w[i] * (y[i] - model[i]);
       }
       offset /= n;  // the hump's height, in closed form
 
@@ -715,7 +721,7 @@ static double _fit_texture_scale(const double *const restrict sigmas,
       for(int i = 0; i < nbands; i++)
       {
         const double d = y[i] - model[i] - offset;
-        residual += weights[i] * d * d;
+        residual += w[i] * d * d;
       }
 
       if(residual < best_residual)
