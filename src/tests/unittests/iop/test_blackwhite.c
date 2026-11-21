@@ -75,7 +75,9 @@ static int _setup(void **state)
   _fixture_t *f = calloc(1, sizeof(_fixture_t));
   assert_non_null(f);
 
-  dt_pthread_mutex_init(&f->self.gui_lock);
+  // recursive, as dt_iop_gui_init() makes it: the module nests its own
+  // critical sections around the hand-off's
+  dt_pthread_recursive_mutex_init(&f->self.gui_lock);
   f->self.gui_data = &f->g;
   f->self.dev = &f->dev;
   f->dev.gui_attached = TRUE;
@@ -128,8 +130,13 @@ static int _teardown(void **state)
 static void _arm(_fixture_t *f, const _bw_auto_mode_t mode)
 {
   f->g.auto_mode = mode;
-  f->g.auto_request++;
-  f->g.auto_state = 1;
+  dt_iop_area_pick_arm(&f->self, &f->g.pick);
+}
+
+// what process_cl() asks before it hands a run to process()
+static gboolean _pending(_fixture_t *f)
+{
+  return dt_iop_area_pick_pending(&f->self, &f->piece, &f->g.pick, NULL);
 }
 
 static void _recommit(_fixture_t *f)
@@ -153,7 +160,7 @@ static void test_untiled_preview_serves_pick(void **state)
 
   _run(f);
 
-  assert_int_equal(f->g.auto_state, 2);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_READY);
   const dt_iop_blackwhite_params_t *r = &f->g.auto_params;
   assert_true(r->filter);
   assert_float_equal(r->hue, 180.f, 1.f);
@@ -176,7 +183,7 @@ static void test_strength_pick_keeps_filter(void **state)
 
   _run(f);
 
-  assert_int_equal(f->g.auto_state, 2);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_READY);
   const dt_iop_blackwhite_params_t *r = &f->g.auto_params;
   assert_true(r->filter);
   assert_float_equal(r->hue, 40.f, 0.f);
@@ -194,13 +201,13 @@ static void test_tiled_run_leaves_pick_pending(void **state)
 
   f->pipe.tiling = TRUE;
   _run(f);
-  assert_int_equal(f->g.auto_state, 1);
-  assert_true(_auto_pick_pending(&f->self, &f->piece, NULL, NULL));
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_REQUESTED);
+  assert_true(_pending(f));
 
   f->pipe.tiling = FALSE;
   _run(f);
-  assert_int_equal(f->g.auto_state, 2);
-  assert_false(_auto_pick_pending(&f->self, &f->piece, NULL, NULL));
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_READY);
+  assert_false(_pending(f));
 }
 
 static void test_only_the_darkroom_preview_claims(void **state)
@@ -209,24 +216,24 @@ static void test_only_the_darkroom_preview_claims(void **state)
   _arm(f, BW_AUTO_ALL);
 
   f->pipe.type = DT_DEV_PIXELPIPE_FULL;
-  assert_false(_auto_pick_pending(&f->self, &f->piece, NULL, NULL));
+  assert_false(_pending(f));
   _run(f);
-  assert_int_equal(f->g.auto_state, 1);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_REQUESTED);
 
   f->pipe.type = DT_DEV_PIXELPIPE_EXPORT;
-  assert_false(_auto_pick_pending(&f->self, &f->piece, NULL, NULL));
+  assert_false(_pending(f));
   _run(f);
-  assert_int_equal(f->g.auto_state, 1);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_REQUESTED);
 
   f->pipe.type = DT_DEV_PIXELPIPE_PREVIEW;
   f->dev.gui_attached = FALSE;
-  assert_false(_auto_pick_pending(&f->self, &f->piece, NULL, NULL));
+  assert_false(_pending(f));
   _run(f);
-  assert_int_equal(f->g.auto_state, 1);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_REQUESTED);
 
   f->dev.gui_attached = TRUE;
-  f->g.auto_state = 0;
-  assert_false(_auto_pick_pending(&f->self, &f->piece, NULL, NULL));
+  dt_iop_area_pick_cancel(&f->self, &f->g.pick);
+  assert_false(_pending(f));
 }
 
 static void test_superseded_result_is_dropped(void **state)
@@ -236,21 +243,21 @@ static void test_superseded_result_is_dropped(void **state)
 
   unsigned request = 0;
   _bw_auto_mode_t mode = BW_AUTO_NONE;
-  assert_true(_auto_pick_pending(&f->self, &f->piece, &request, &mode));
+  assert_true(_auto_pick_claim(&f->self, &f->piece, &request, &mode));
   assert_int_equal(mode, BW_AUTO_FILTER);
 
   // a second drag while the first is being measured
   _arm(f, BW_AUTO_CHROMA_CONTRAST);
   const dt_iop_blackwhite_params_t stale = { .filter = TRUE, .hue = 99.f };
   _auto_pick_publish(&f->self, request, &stale);
-  assert_int_equal(f->g.auto_state, 1);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_REQUESTED);
   assert_float_equal(f->g.auto_params.hue, 0.f, 0.f);
 
   // and a pick withdrawn by a focus loss
-  assert_true(_auto_pick_pending(&f->self, &f->piece, &request, &mode));
-  f->g.auto_state = 0;
+  assert_true(_auto_pick_claim(&f->self, &f->piece, &request, &mode));
+  dt_iop_area_pick_cancel(&f->self, &f->g.pick);
   _auto_pick_publish(&f->self, request, &stale);
-  assert_int_equal(f->g.auto_state, 0);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_IDLE);
 }
 
 static void test_measuring_leaves_pixels_alone(void **state)
@@ -269,13 +276,13 @@ static void test_measuring_leaves_pixels_alone(void **state)
     f->p.chroma_contrast = cc ? 0.5f : 0.f;
     _recommit(f);
 
-    f->g.auto_state = 0;
+    dt_iop_area_pick_cancel(&f->self, &f->g.pick);
     _run(f);
     memcpy(ref, f->out, n * sizeof(float));
 
     _arm(f, BW_AUTO_ALL);
     _run(f);
-    assert_int_equal(f->g.auto_state, 2);
+    assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_READY);
     assert_memory_equal(ref, f->out, n * sizeof(float));
   }
   dt_free_align(ref);

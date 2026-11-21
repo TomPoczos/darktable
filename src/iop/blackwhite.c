@@ -39,6 +39,7 @@
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "iop/area_pick.h"
 #include "iop/iop_api.h"
 #include "libs/lib.h"
 
@@ -86,18 +87,15 @@ typedef struct dt_iop_blackwhite_gui_data_t
   GtkWidget *eye_response;
   GtkWidget *picker_all;      // standalone picker driving all of the above at once
 
-  // cross-thread hand-off for the area pickers: color_picker_apply() records
-  // what the picked area is meant to drive and flips auto_state to 1;
-  // process() measures on a copy when it sees state 1 on an untiled preview
-  // run (process_cl() hands it every preview run while one is pending) and
-  // writes the result back as state 2, but only if auto_request still names
-  // the pick it answered, so a drag made meanwhile is never overwritten by a
-  // stale result; the preview-pipe-finished signal handler (GUI thread) then
-  // copies the settings auto_mode owns from auto_params into the params and
-  // resets state to 0. every access is under
-  // dt_iop_gui_enter/leave_critical_section.
-  int auto_state; // 0: idle, 1: computation requested, 2: result ready to apply
-  unsigned auto_request; // bumped by every pick
+  // cross-thread hand-off for the area pickers (iop/area_pick.h):
+  // color_picker_apply() records in auto_mode what the picked area is meant
+  // to drive and arms the pick; process() measures it on an untiled preview
+  // run and leaves the result in auto_params; the preview-pipe-finished
+  // signal handler (GUI thread) then copies the settings auto_mode owns from
+  // auto_params into the params. auto_mode and auto_params are read and
+  // written under dt_iop_gui_enter/leave_critical_section, in the same
+  // section as the pick call they go with.
+  dt_iop_area_pick_t pick;
   _bw_auto_mode_t auto_mode;
   dt_iop_blackwhite_params_t auto_params;
 } dt_iop_blackwhite_gui_data_t;
@@ -892,25 +890,21 @@ static void _auto_compute(dt_iop_blackwhite_params_t *const dp,
   if(mode & BW_AUTO_CHROMA_CONTRAST) _auto_chroma_contrast(dp, &m, region, M);
 }
 
-// a pick waiting for this preview run to measure it, and which pick that is
-// (request and mode may be NULL). the measurement needs the pixels on the
-// host, so process_cl() hands every such run to process(), tiled or not:
-// whether the run can serve it is then decided exactly as with OpenCL off.
-static gboolean _auto_pick_pending(dt_iop_module_t *self,
-                                   const dt_dev_pixelpipe_iop_t *const piece,
-                                   unsigned *const request,
-                                   _bw_auto_mode_t *const mode)
+// a pick this preview run can measure, which pick that is and what it is
+// meant to set. a tile cannot, and the pick then stays pending.
+static gboolean _auto_pick_claim(dt_iop_module_t *self,
+                                 const dt_dev_pixelpipe_iop_t *const piece,
+                                 unsigned *const request,
+                                 _bw_auto_mode_t *const mode)
 {
   dt_iop_blackwhite_gui_data_t *g = self->gui_data;
-  if(!g || !self->dev->gui_attached || !dt_pipe_is_preview(piece->pipe))
-    return FALSE;
+  if(!g) return FALSE;
 
   dt_iop_gui_enter_critical_section(self);
-  const gboolean pending = g->auto_state == 1;
-  if(request) *request = g->auto_request;
-  if(mode) *mode = g->auto_mode;
+  const gboolean claimed = dt_iop_area_pick_claim(self, piece, &g->pick, request);
+  *mode = g->auto_mode;
   dt_iop_gui_leave_critical_section(self);
-  return pending;
+  return claimed;
 }
 
 // hand a finished measurement to the GUI thread, unless it is for nobody: a
@@ -922,11 +916,8 @@ static void _auto_pick_publish(dt_iop_module_t *self,
 {
   dt_iop_blackwhite_gui_data_t *g = self->gui_data;
   dt_iop_gui_enter_critical_section(self);
-  if(g->auto_state == 1 && g->auto_request == request)
-  {
+  if(dt_iop_area_pick_publish(self, &g->pick, request))
     g->auto_params = *result;
-    g->auto_state = 2;
-  }
   dt_iop_gui_leave_critical_section(self);
 }
 
@@ -958,8 +949,7 @@ void process(dt_iop_module_t *self,
   // pending and is served by the next untiled preview run.
   unsigned auto_request = 0;
   _bw_auto_mode_t auto_mode = BW_AUTO_NONE;
-  if(!piece->pipe->tiling
-     && _auto_pick_pending(self, piece, &auto_request, &auto_mode))
+  if(_auto_pick_claim(self, piece, &auto_request, &auto_mode))
   {
     // the picker hands us a mean over the area, which is nowhere near
     // enough here (we need a covariance and a variogram over the actual
@@ -1094,7 +1084,8 @@ int process_cl(dt_iop_module_t *self,
   // never be answered. the pipe falls back to the CPU for this module and
   // run only; inside a tiled run the tiling is abandoned and the CPU decides
   // afresh whether it needs to tile
-  if(_auto_pick_pending(self, piece, NULL, NULL))
+  const dt_iop_blackwhite_gui_data_t *const g = self->gui_data;
+  if(g && dt_iop_area_pick_pending(self, piece, &g->pick, NULL))
     return DT_OPENCL_PROCESS_CL;
 
   const int devid = piece->pipe->devid;
@@ -1199,15 +1190,11 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   if(!g) return;
 
   dt_iop_gui_enter_critical_section(self);
-  const int state = g->auto_state;
-  dt_iop_gui_leave_critical_section(self);
-  if(state != 2) return;
-
-  dt_iop_gui_enter_critical_section(self);
+  const gboolean ready = dt_iop_area_pick_take(self, &g->pick);
   const dt_iop_blackwhite_params_t result = g->auto_params;
   const _bw_auto_mode_t mode = g->auto_mode;
-  g->auto_state = 0;
   dt_iop_gui_leave_critical_section(self);
+  if(!ready) return;
 
   // write directly into params and commit *before* refreshing the widgets:
   // the refresh below deliberately runs under the gui-update guard and so
@@ -1261,8 +1248,7 @@ void color_picker_apply(dt_iop_module_t *self,
 
   dt_iop_gui_enter_critical_section(self);
   g->auto_mode = mode;
-  g->auto_request++;
-  g->auto_state = 1;
+  dt_iop_area_pick_arm(self, &g->pick);
   dt_iop_gui_leave_critical_section(self);
 
   dt_dev_reprocess_preview(self->dev, self->iop_order);
@@ -1277,9 +1263,7 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
   // the picker that asked for a measurement has just been switched off, and
   // on an image switch the result would land in the wrong image's history
   dt_iop_blackwhite_gui_data_t *g = self->gui_data;
-  dt_iop_gui_enter_critical_section(self);
-  g->auto_state = 0;
-  dt_iop_gui_leave_critical_section(self);
+  dt_iop_area_pick_cancel(self, &g->pick);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -1310,8 +1294,7 @@ void gui_init(dt_iop_module_t *self)
 {
   dt_iop_blackwhite_gui_data_t *g = IOP_GUI_ALLOC(blackwhite);
 
-  g->auto_state = 0;
-  g->auto_request = 0;
+  g->pick = (dt_iop_area_pick_t){ .state = DT_IOP_AREA_PICK_IDLE, .request = 0 };
   g->auto_mode = BW_AUTO_NONE;
 
   // self->widget is lazily created as a vbox by the first dt_bauhaus_*_from_params
