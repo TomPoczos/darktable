@@ -113,6 +113,36 @@ static void test_eigf_exposure_invariant(void **state)
   dt_free_align(ref);
 }
 
+// the log-domain filter needs no lift: it is centred on the frame's own mean
+// log luminance, which follows the exposure, so only rounding differs
+static void test_log_exposure_invariant(void **state)
+{
+  dt_iop_contrast_params_t p;
+  _params(&p);
+  p.filter = DT_CT_FILTER_LOG;
+  float *ref = _correction_at(&p, 0.0f);
+  for(int e = -10; e <= 8; e += 6)
+  {
+    float *c = _correction_at(&p, (float)e);
+    assert_true(_max_abs_diff(ref, c, 256 * 256) < 1e-4f);
+    dt_free_align(c);
+  }
+  dt_free_align(ref);
+}
+
+// the two filters are distinct: the log one is not eigf under another name
+static void test_filters_differ_at_edges(void **state)
+{
+  dt_iop_contrast_params_t p;
+  _params(&p);
+  float *eigf = _correction_at(&p, 0.0f);
+  p.filter = DT_CT_FILTER_LOG;
+  float *lg = _correction_at(&p, 0.0f);
+  assert_true(_max_abs_diff(eigf, lg, 256 * 256) > 1e-2f);
+  dt_free_align(eigf);
+  dt_free_align(lg);
+}
+
 // the v4 layout, as a v4 edit's history blob carries it
 typedef struct _v4_params_t
 {
@@ -157,6 +187,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_gate_without_bias_is_open),
     cmocka_unit_test(test_gate_is_wiener_gain),
     cmocka_unit_test(test_eigf_exposure_invariant),
+    cmocka_unit_test(test_log_exposure_invariant),
+    cmocka_unit_test(test_filters_differ_at_edges),
     cmocka_unit_test(test_v5_appends_to_v4),
     cmocka_unit_test(test_v4_upgrade_keeps_eigf),
   };

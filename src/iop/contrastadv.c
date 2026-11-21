@@ -28,7 +28,8 @@ And then further explored and optimized by Christian Bouhon
 https://discuss.pixls.us/t/contrast-management-rgb-a-new-scene-referred-approach-poc/56004
 
 Current status as implemented by Jandren:
-- Local contrast in log space based on the eigf surface blur filter.
+- Local contrast in log space, split into bands with an edge-aware guided filter:
+  a log-domain one, or the eigf surface blur filter edits made before it keep.
 */
 
 /* Work around a compiler bug, see
@@ -181,6 +182,7 @@ typedef struct _ct_ladder_t
 typedef enum dt_iop_contrast_filter_t
 {
   DT_CT_FILTER_EIGF = 0,  // $DESCRIPTION: "linear"
+  DT_CT_FILTER_LOG = 1,   // $DESCRIPTION: "logarithmic"
 } dt_iop_contrast_filter_t;
 
 typedef struct dt_iop_contrast_params_t
@@ -191,7 +193,7 @@ typedef struct dt_iop_contrast_params_t
   float edge_protection;      // $MIN: -10.0 $MAX: 10.0 $DEFAULT: 0.0 $DESCRIPTION: "adjust edge protection"
   int filter_iterations;      // $MIN: 1 $MAX: 20 $DEFAULT: 1 $DESCRIPTION: "filter iterations"
   float noise_bias;           // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.001 $DESCRIPTION: "noise bias"
-  dt_iop_contrast_filter_t filter;  // $DEFAULT: DT_CT_FILTER_EIGF $DESCRIPTION: "guided filter"
+  dt_iop_contrast_filter_t filter;  // $DEFAULT: DT_CT_FILTER_LOG $DESCRIPTION: "guided filter"
 } dt_iop_contrast_params_t;
 
 typedef struct dt_iop_contrast_data_t
@@ -234,6 +236,7 @@ typedef struct dt_iop_contrast_gui_data_t
   GtkWidget *gain_local_contrast;
   GtkWidget *band[CT_BANDS];
   GtkWidget *scale_shift;
+  GtkWidget *filter;
   GtkWidget *edge_protection;
   GtkWidget *filter_iterations;
   GtkWidget *noise_bias;
@@ -1762,8 +1765,78 @@ static inline void compute_luminance(const float *const restrict in,
 // before the bands come out bit for bit as they did
 #define CT_EIGF_LIFT 256.0f
 
-// the ladder: every band a direct, full-resolution eigf call against the
-// untouched luminance, accumulated as it goes so no band is ever stored
+// the log-domain guided filter (common/fast_gaussian_guided_filter.h's
+// filter), run on eigf's own downsampled path: the same clamp(sigma, 1, 4)
+// point-sampled downscale, the same gaussian moments of the value and its
+// square on the small grid and the same bilinear upscale, so it costs about
+// what eigf does. image holds log2 luminance and is filtered in place.
+//
+// it works on log2 luminance, so it is exposure-invariant without eigf's
+// normalization by the local level, and its halos come out symmetric about
+// an edge where eigf's linear-domain mean leaves the dark side's deeper.
+// eps is eigf's feathering over ln(2)^2: eigf's normalized variance
+// var(L) / (mean * L) is ln(2)^2 var(log2 L) for small signals, so texture is
+// smoothed alike by both and edge_protection keeps its meaning.
+//
+// the variance is a difference of two blurred moments, which cancels badly
+// in float far from 0; centre is subtracted first and added back after.
+// the result does not depend on it in exact arithmetic
+__DT_CLONE_TARGETS__
+static void _log_guided_filter(float *const restrict image,
+                               const size_t width, const size_t height,
+                               const float sigma, const float feathering,
+                               const int iterations, const float centre)
+{
+  const float scaling = fmaxf(fminf(sigma, 4.0f), 1.0f);
+  const float ds_sigma = fmaxf(sigma / scaling, 1.0f);
+  const size_t ds_width = width / scaling;
+  const size_t ds_height = height / scaling;
+  const size_t npixels = width * height;
+  const size_t ds_npixels = ds_width * ds_height;
+  const float eps = feathering / (float)(M_LN2 * M_LN2);
+
+  float *const restrict ds_image = dt_alloc_align_float(ds_npixels);
+  float *const restrict ds_av = dt_alloc_align_float(2 * ds_npixels);
+  float *const restrict av = dt_alloc_align_float(2 * npixels);
+  if(!ds_image || !ds_av || !av)
+  {
+    // left unfiltered, the band comes out empty rather than wrong
+    dt_control_log(_("advanced contrast failed to allocate memory, check your RAM settings"));
+    goto clean;
+  }
+
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels; k++)
+    image[k] -= centre;
+
+  for(int i = 0; i < iterations; i++)
+  {
+    interpolate_bilinear(image, width, height, ds_image, ds_width, ds_height, 1);
+    eigf_variance_analysis_no_mask(ds_image, ds_av, ds_width, ds_height, ds_sigma);
+    interpolate_bilinear(ds_av, ds_width, ds_height, av, width, height, 2);
+
+    DT_OMP_FOR()
+    for(size_t k = 0; k < npixels; k++)
+    {
+      const float mean = av[2 * k];
+      const float var = fmaxf(av[2 * k + 1], 0.0f);
+      const float a = var / (var + eps);
+      image[k] = a * image[k] + (1.0f - a) * mean;
+    }
+  }
+
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels; k++)
+    image[k] += centre;
+
+clean:
+  dt_free_align(ds_image);
+  dt_free_align(ds_av);
+  dt_free_align(av);
+}
+
+// the ladder: every band a direct filter call against the untouched
+// luminance, accumulated as it goes so no band is ever stored
 // (research.md §2.4 option A; see phase0-hybrid-pyramid.md for why this is
 // the decomposition this module ships).
 //
@@ -1802,21 +1875,73 @@ static void _decompose_and_accumulate(const float *const restrict lum,
   memcpy(coarsest, lum, npixels * sizeof(float));
   memset(correction, 0, npixels * sizeof(float));
 
+  const gboolean log_filter = d->filter == DT_CT_FILTER_LOG;
   float *const restrict log_lum = dt_alloc_align_float(npixels);
   float *const restrict blur = dt_alloc_align_float(npixels);
-  if(!log_lum || !blur)
+  // the log filter starts every band from the untouched log luminance, which
+  // log_lum stops holding after the first band
+  float *const restrict log_in = log_filter ? dt_alloc_align_float(npixels) : NULL;
+  if(!log_lum || !blur || (log_filter && !log_in))
   {
     // correction is already zero and coarsest already holds lum, so the
     // caller falls through to an identity render; only the message is owed
     dt_control_log(_("advanced contrast failed to allocate memory, check your RAM settings"));
     dt_free_align(log_lum);
     dt_free_align(blur);
+    dt_free_align(log_in);
     return;
   }
 
   DT_OMP_FOR()
   for(size_t p = 0; p < npixels; p++)
     log_lum[p] = log2f(fmaxf(lum[p], NORM_MIN));
+
+  if(log_filter)
+  {
+    // the frame's own mean keeps the filter's variance near 0, where float
+    // cancels least, at any exposure. preview and full pipe see different
+    // means; only rounding depends on it
+    memcpy(log_in, log_lum, npixels * sizeof(float));
+    double sum = 0.0;
+    DT_OMP_FOR(reduction(+ : sum))
+    for(size_t p = 0; p < npixels; p++)
+      sum += log_in[p];
+    const float centre = (float)(sum / (double)MAX(npixels, 1));
+
+    for(int k = 0; k < d->nbands; k++)
+    {
+      memcpy(blur, log_in, npixels * sizeof(float));
+      _log_guided_filter(blur, width, height, d->sigma[k], d->feathering[k], d->iterations, centre);
+
+      const float band_scale = d->band_scale[k];
+      const gboolean is_display = (display_band == k);
+      const gboolean detail_mode = (display_band == -2);
+
+      DT_OMP_FOR()
+      for(size_t p = 0; p < npixels; p++)
+      {
+        const float b_k = log_lum[p] - blur[p];
+        if(is_display) correction[p] = b_k;
+        else if(detail_mode) correction[p] += b_k;
+        else if(display_band < 0) correction[p] += band_scale * b_k;
+        if(bt) bt->scratch_full[p] = b_k;
+        log_lum[p] = blur[p];
+      }
+      if(bt) _band_tables_accumulate(bt, k, width, height);
+
+      if(k == d->nbands - 1)
+      {
+        DT_OMP_FOR()
+        for(size_t p = 0; p < npixels; p++)
+          coarsest[p] = exp2f(blur[p]);
+      }
+    }
+
+    dt_free_align(log_in);
+    dt_free_align(log_lum);
+    dt_free_align(blur);
+    return;
+  }
 
   for(int k = 0; k < d->nbands; k++)
   {
@@ -3839,7 +3964,7 @@ void init_presets(dt_iop_module_so_t *self)
   p.edge_protection = 0.0f;
   p.filter_iterations = 1;
   p.noise_bias = 0.001f;
-  p.filter = DT_CT_FILTER_EIGF;
+  p.filter = DT_CT_FILTER_LOG;
   for(int k = 0; k < CT_BANDS; k++) p.band[k] = 1.0f;
 
   // implementation-plan-2.md §5.2/§4.3: sigma-native grid, frame-relative
@@ -5172,6 +5297,15 @@ void gui_init(dt_iop_module_t *self)
        "background -- is declined rather than guessed at. if a pick over deep\n"
        "shadow logs \"looks like noise\", raise the noise bias below and pick\n"
        "again"));
+
+  g->filter = dt_bauhaus_combobox_from_params(self, "filter");
+  gtk_widget_set_tooltip_text(g->filter,
+     _("the edge-aware filter the bands are split off with.\n"
+       "logarithmic: halos come out as strong on the dark side of an edge\n"
+       "as on the bright side, and strong texture keeps its boost.\n"
+       "linear: the filter edits made before this choice keep. it darkens\n"
+       "the dark side of an edge more than it brightens the bright one, and\n"
+       "boosts strong texture less than faint texture"));
 
   g->edge_protection = dt_bauhaus_slider_from_params(self, "edge_protection");
   dt_bauhaus_slider_set_soft_range(g->edge_protection, -2.0, 2.0);
