@@ -2407,14 +2407,21 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 // needed here the way modify_roi_in's own sigma[] needs one.
 //
 // implementation-plan-3.md §1.3/implementation-plan-4.md §5.2:
-// CT_GAUSSIAN_SIGMA_FACTOR does **not** belong here, and the next person to
-// find it will want to sprinkle it in. This sigma is pure geometry -- a
-// detail level turned into a frame-relative size, with no dt_gaussian_blur
-// behind it to have widened anything. The correction it eventually drives is
-// applied by fast_eigf_surface_blur at d->sigma[k], which is a guided
-// filter, not Deriche's smoother, so it does not inherit the factor either.
-// _build_ladder's two dt_gaussian_init calls are the module's only ones, and
-// its rung labels are the only thing the factor applies to.
+// CT_GAUSSIAN_SIGMA_FACTOR is not applied here. This sigma is geometry -- a
+// detail level turned into a frame-relative size -- and the default curve,
+// the presets and every pick are projected against it, so scaling it moves
+// all of them.
+//
+// The bands themselves do inherit part of that factor: fast_eigf_surface_blur
+// takes its local mean and variance with dt_gaussian_blur (eigf.h:155-157),
+// the Deriche smoother the ladder's rung labels are corrected for. Measured
+// through _decompose_and_accumulate on low-amplitude sinusoids, every band
+// but the two finest surviving ones (where modify_roi_in's pixel term pulls
+// the other way) responds 0.12-0.18 octave coarser (energy centroid, beta
+// 2.6) than the gaussian H_k this sigma models, at preview and export scale
+// alike; an octave-wide Deriche DoG peaks at 1.15x the gaussian one's sigma.
+// Their peak height, 0.39 against 0.47, is what _compute_band_calibration
+// absorbs; the position it does not.
 static void _ct_band_sigma(float *const restrict sigma, const float scale_shift)
 {
   int idx = 0;
