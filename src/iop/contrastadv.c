@@ -1810,12 +1810,16 @@ static void _decompose_and_accumulate(const float *const restrict lum,
 // whole accumulated correction rather than per band (research.md's noise
 // model is about the local signal level, which the coarsest band already
 // estimates about as well as any finer one would).
+//
+// the guard only keeps 0/0 away. a luminance floor such as NORM_MIN must not
+// stand in for it: on this squared luminance it would cut contrast as c^2
+// below c = 3.9e-3 (6.4 EV under middle grey) at any noise bias, 0 included
 __DT_CLONE_TARGETS__
 static inline float _wiener_gate(const float coarsest_pixel, const float noise_bias)
 {
   const float noise_power = noise_bias * noise_bias;
   const float combined_power = coarsest_pixel * coarsest_pixel;
-  return fmaxf(combined_power - noise_power, 0.0f) / fmaxf(combined_power, NORM_MIN);
+  return fmaxf(combined_power - noise_power, 0.0f) / fmaxf(combined_power, FLT_MIN);
 }
 
 // Apply the accumulated, gated correction in linear space.
