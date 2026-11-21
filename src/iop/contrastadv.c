@@ -78,7 +78,7 @@ Current status as implemented by Jandren:
 #include <omp.h>
 #endif
 
-DT_MODULE_INTROSPECTION(4, dt_iop_contrast_params_t)
+DT_MODULE_INTROSPECTION(5, dt_iop_contrast_params_t)
 
 #define CT_BANDS 9          // detail levels 2..10, one node per octave
 #define CT_BAND_D0 2.0f     // detail level of the coarsest node
@@ -177,6 +177,12 @@ typedef struct _ct_ladder_t
   double noise_floor[CT_MAX_BANDS];  // §2.4: per-rung, frame-wide block-minimum noise estimate
 } _ct_ladder_t;
 
+// the edge-aware filter each band is split off with
+typedef enum dt_iop_contrast_filter_t
+{
+  DT_CT_FILTER_EIGF = 0,  // $DESCRIPTION: "linear"
+} dt_iop_contrast_filter_t;
+
 typedef struct dt_iop_contrast_params_t
 {
   float gain_local_contrast;  // $MIN: 0.0 $MAX: 20.0 $DEFAULT: 1.0  $DESCRIPTION: "gain"
@@ -185,6 +191,7 @@ typedef struct dt_iop_contrast_params_t
   float edge_protection;      // $MIN: -10.0 $MAX: 10.0 $DEFAULT: 0.0 $DESCRIPTION: "adjust edge protection"
   int filter_iterations;      // $MIN: 1 $MAX: 20 $DEFAULT: 1 $DESCRIPTION: "filter iterations"
   float noise_bias;           // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.001 $DESCRIPTION: "noise bias"
+  dt_iop_contrast_filter_t filter;  // $DEFAULT: DT_CT_FILTER_EIGF $DESCRIPTION: "guided filter"
 } dt_iop_contrast_params_t;
 
 typedef struct dt_iop_contrast_data_t
@@ -205,6 +212,7 @@ typedef struct dt_iop_contrast_data_t
   float band_scale[CT_BANDS];
   int iterations;
   float noise_bias;
+  dt_iop_contrast_filter_t filter;
 } dt_iop_contrast_data_t;
 
 // values 0 .. CT_BANDS-1 select one band's own raw b_k (param-space index,
@@ -344,6 +352,40 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
                                             dt_dev_pixelpipe_iop_t *piece)
 {
   return IOP_CS_RGB;
+}
+
+int legacy_params(dt_iop_module_t *self,
+                  const void *const old_params,
+                  const int old_version,
+                  void **new_params,
+                  int32_t *new_params_size,
+                  int *new_version)
+{
+  if(old_version == 4)
+  {
+    typedef struct dt_iop_contrast_params_v4_t
+    {
+      float gain_local_contrast;
+      float band[CT_BANDS];
+      float scale_shift;
+      float edge_protection;
+      int filter_iterations;
+      float noise_bias;
+    } dt_iop_contrast_params_v4_t;
+
+    // v5 appended the filter; a v4 edit was made with eigf and keeps it, so
+    // it renders as it did
+    dt_iop_contrast_params_t *n = calloc(1, sizeof(dt_iop_contrast_params_t));
+    if(!n) return 1;
+    memcpy(n, old_params, sizeof(dt_iop_contrast_params_v4_t));
+    n->filter = DT_CT_FILTER_EIGF;
+
+    *new_params = n;
+    *new_params_size = sizeof(dt_iop_contrast_params_t);
+    *new_version = 5;
+    return 0;
+  }
+  return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -2339,6 +2381,7 @@ void commit_params(dt_iop_module_t *self,
   d->gain_local_contrast = p->gain_local_contrast;
   d->noise_bias = p->noise_bias;
   d->scale_shift = p->scale_shift;
+  d->filter = p->filter;
   for(int k = 0; k < CT_BANDS; k++)
     d->band[k] = p->band[k];
 
@@ -3796,6 +3839,7 @@ void init_presets(dt_iop_module_so_t *self)
   p.edge_protection = 0.0f;
   p.filter_iterations = 1;
   p.noise_bias = 0.001f;
+  p.filter = DT_CT_FILTER_EIGF;
   for(int k = 0; k < CT_BANDS; k++) p.band[k] = 1.0f;
 
   // implementation-plan-2.md §5.2/§4.3: sigma-native grid, frame-relative

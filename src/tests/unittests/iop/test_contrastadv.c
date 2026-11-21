@@ -113,12 +113,52 @@ static void test_eigf_exposure_invariant(void **state)
   dt_free_align(ref);
 }
 
+// the v4 layout, as a v4 edit's history blob carries it
+typedef struct _v4_params_t
+{
+  float gain_local_contrast;
+  float band[CT_BANDS];
+  float scale_shift;
+  float edge_protection;
+  int filter_iterations;
+  float noise_bias;
+} _v4_params_t;
+
+// v5 only appends the filter, so a v4 blob is its prefix byte for byte, and
+// nothing after it is padding the upgrade could leave indeterminate
+static void test_v5_appends_to_v4(void **state)
+{
+  assert_int_equal(offsetof(dt_iop_contrast_params_t, filter), sizeof(_v4_params_t));
+  assert_int_equal(sizeof(dt_iop_contrast_params_t),
+                   sizeof(_v4_params_t) + sizeof(dt_iop_contrast_filter_t));
+}
+
+// a v4 edit comes out of the upgrade exactly as it was, still on eigf
+static void test_v4_upgrade_keeps_eigf(void **state)
+{
+  const _v4_params_t old = { 1.7f, { 1.0f, 1.02f, 1.05f, 1.1f, 1.18f, 1.26f, 1.3f, 1.25f, 1.15f },
+                             0.3f, -1.5f, 2, 0.004f };
+  void *new_params = NULL;
+  int32_t new_size = 0;
+  int new_version = 0;
+  assert_int_equal(legacy_params(NULL, &old, 4, &new_params, &new_size, &new_version), 0);
+  assert_int_equal(new_version, 5);
+  assert_int_equal(new_size, sizeof(dt_iop_contrast_params_t));
+  assert_memory_equal(new_params, &old, sizeof(old));
+  assert_int_equal(((dt_iop_contrast_params_t *)new_params)->filter, DT_CT_FILTER_EIGF);
+  free(new_params);
+
+  assert_int_equal(legacy_params(NULL, &old, 3, &new_params, &new_size, &new_version), 1);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_gate_without_bias_is_open),
     cmocka_unit_test(test_gate_is_wiener_gain),
     cmocka_unit_test(test_eigf_exposure_invariant),
+    cmocka_unit_test(test_v5_appends_to_v4),
+    cmocka_unit_test(test_v4_upgrade_keeps_eigf),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
