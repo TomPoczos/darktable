@@ -84,6 +84,7 @@ TERMINOLOGY:
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "iop/area_pick.h"
 #include "iop/iop_api.h"
 #include "libs/lib.h"
 #include "common/iop_group.h"
@@ -153,20 +154,6 @@ typedef struct dt_iop_contrastntexture_global_data_t
   int kernel_guided_filter_pack;
 } dt_iop_contrastntexture_global_data_t;
 
-// the journey of one pick between two threads: color_picker_apply() arms it on
-// the GUI thread, process() claims and measures it on the pipe thread, and the
-// preview-pipe-finished handler commits the result back on the GUI thread. the
-// claim is what keeps a second drag from being swallowed: the measurement
-// takes tens of milliseconds, and without it an in-flight result would land on
-// top of a newer request and strand it.
-typedef enum _ct_auto_state_t
-{
-  CT_AUTO_IDLE = 0,   // nothing pending
-  CT_AUTO_REQUESTED,  // a pick is waiting for a preview pass to measure it
-  CT_AUTO_MEASURING,  // process() has claimed that pick and is working on it
-  CT_AUTO_READY       // a result is waiting for the GUI thread to commit
-} _ct_auto_state_t;
-
 // what the measurement had to say for itself
 typedef enum _ct_auto_result_t
 {
@@ -197,9 +184,13 @@ typedef struct dt_iop_contrastntexture_gui_data_t
   // than the slider's quad, which shows the low pass preview.
   GtkWidget *detail_level_picker;
 
-  // cross-thread hand-off for the detail level area picker. every read and
-  // write of these three goes through dt_iop_gui_enter/leave_critical_section.
-  _ct_auto_state_t auto_state;
+  // cross-thread hand-off for the detail level area picker (iop/area_pick.h):
+  // color_picker_apply() arms it on the GUI thread, process() claims and
+  // measures it on the pipe thread, and the preview-pipe-finished handler
+  // commits the result back on the GUI thread. the result fields are read and
+  // written under dt_iop_gui_enter/leave_critical_section, in the same
+  // section as the pick call they go with.
+  dt_iop_area_pick_t pick;
   _ct_auto_result_t auto_result;
   float auto_detail_level;
 } dt_iop_contrastntexture_gui_data_t;
@@ -1197,7 +1188,8 @@ static void _auto_detail_level(dt_iop_module_t *self,
                                dt_iop_contrastntexture_gui_data_t *g,
                                const float *const restrict log_luminance,
                                const dt_iop_roi_t *const roi_in,
-                               const dt_dev_pixelpipe_iop_t *const piece)
+                               const dt_dev_pixelpipe_iop_t *const piece,
+                               const unsigned request)
 {
   // the picker hands back a mean over the area, which is of no use here -- we
   // need a scale-space ladder over the actual pixels -- so take the box it drew
@@ -1246,30 +1238,12 @@ static void _auto_detail_level(dt_iop_module_t *self,
   // leave it armed and drop what we just computed rather than committing a
   // size for an area the user has moved on from; and if focus left the module
   // in the meantime, drop it as well.
-  if(g->auto_state == CT_AUTO_MEASURING)
+  if(dt_iop_area_pick_publish(self, &g->pick, request))
   {
     g->auto_detail_level = level;
     g->auto_result = result;
-    g->auto_state = CT_AUTO_READY;
   }
   dt_iop_gui_leave_critical_section(self);
-}
-
-// a pick waiting for this pipe run to measure it. only the CPU path can serve
-// one, since the measurement needs the luminance buffer on the host.
-static gboolean _auto_pick_pending(dt_iop_module_t *self,
-                                   const dt_iop_contrastntexture_gui_data_t *const g,
-                                   const dt_dev_pixelpipe_iop_t *const piece)
-{
-  if(!g || !self->dev->gui_attached
-     || !dt_pipe_is_preview(piece->pipe)
-     || piece->pipe->tiling)
-    return FALSE;
-
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean pending = g->auto_state == CT_AUTO_REQUESTED;
-  dt_iop_gui_leave_critical_section(self);
-  return pending;
 }
 
 void process(dt_iop_module_t *self,
@@ -1357,18 +1331,9 @@ void process(dt_iop_module_t *self,
   // while the pipe hands us one tile at a time -- the request simply stays
   // pending and is served by the next untiled preview run. it runs here, on
   // the biased log luminance, before the pyramid below overwrites it.
-  if(_auto_pick_pending(self, g, piece))
-  {
-    // claim the pending pick before the slow part, so that a second drag
-    // arriving mid-measurement stays armed instead of being overwritten
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean claimed = g->auto_state == CT_AUTO_REQUESTED;
-    if(claimed) g->auto_state = CT_AUTO_MEASURING;
-    dt_iop_gui_leave_critical_section(self);
-
-    if(claimed)
-      _auto_detail_level(self, g, log_luminance_lowpass, roi_in, piece);
-  }
+  unsigned auto_request = 0;
+  if(g && dt_iop_area_pick_claim(self, piece, &g->pick, &auto_request))
+    _auto_detail_level(self, g, log_luminance_lowpass, roi_in, piece, auto_request);
   memset(corrections, 0, npixels * sizeof(float));
 
   for(int pyramid_level = d->max_used_pyramid_level; pyramid_level >= 0; pyramid_level--)
@@ -1581,8 +1546,11 @@ int process_cl(dt_iop_module_t *self,
   if(piece->colors != 4) return DT_OPENCL_PROCESS_CL;
 
   // hand a preview run with a pick waiting over to process(), which measures
-  // it. the pipe falls back to the CPU for this one module and run only.
-  if(_auto_pick_pending(self, g, piece)) return DT_OPENCL_PROCESS_CL;
+  // it on the luminance buffer it has on the host. the pipe falls back to the
+  // CPU for this one module and run only; inside a tiled run the tiling is
+  // abandoned and the CPU decides afresh whether it needs to tile, so this
+  // hands over tiled runs too
+  if(g && dt_iop_area_pick_pending(self, piece, &g->pick, NULL)) return DT_OPENCL_PROCESS_CL;
 
   const int devid = piece->pipe->devid;
   const int width = roi_in->width;
@@ -1711,10 +1679,9 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   if(!g) return;
 
   dt_iop_gui_enter_critical_section(self);
-  const gboolean ready = g->auto_state == CT_AUTO_READY;
+  const gboolean ready = dt_iop_area_pick_take(self, &g->pick);
   const _ct_auto_result_t result = g->auto_result;
   const float level = g->auto_detail_level;
-  if(ready) g->auto_state = CT_AUTO_IDLE;
   dt_iop_gui_leave_critical_section(self);
 
   if(!ready) return;
@@ -1771,9 +1738,7 @@ void color_picker_apply(dt_iop_module_t *self,
   dt_iop_contrastntexture_gui_data_t *g = self->gui_data;
   if(!g || picker != g->detail_level_picker) return;
 
-  dt_iop_gui_enter_critical_section(self);
-  g->auto_state = CT_AUTO_REQUESTED;
-  dt_iop_gui_leave_critical_section(self);
+  dt_iop_area_pick_arm(self, &g->pick);
 
   dt_dev_reprocess_preview(self->dev, self->iop_order);
 }
@@ -1851,9 +1816,7 @@ void gui_focus(dt_iop_module_t *self, const gboolean in)
     // left armed, it would be picked up by whatever preview pass happens next,
     // reading whatever box the color picker holds by then, and would rewrite the
     // detail level and push a history item with no user action behind it.
-    dt_iop_gui_enter_critical_section(self);
-    g->auto_state = CT_AUTO_IDLE;
-    dt_iop_gui_leave_critical_section(self);
+    dt_iop_area_pick_cancel(self, &g->pick);
   }
 }
 
@@ -2074,7 +2037,7 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_contrastntexture_gui_data_t *g = IOP_GUI_ALLOC(contrastntexture);
   dt_iop_gui_enter_critical_section(self);
   g->details_display = DT_LC_MASK_OFF;
-  g->auto_state = CT_AUTO_IDLE;
+  g->pick = (dt_iop_area_pick_t){ .state = DT_IOP_AREA_PICK_IDLE, .request = 0 };
   g->auto_result = CT_AUTO_NOTHING;
   dt_iop_gui_leave_critical_section(self);
 

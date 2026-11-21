@@ -320,6 +320,123 @@ static void test_level_separates_texture_from_coarser(void **state)
   dt_free_align(v);
 }
 
+// the detail level picker's hand-off on a preview run, as test_blackwhite.c
+// checks it for that module's pickers
+typedef struct _pick_fixture_t
+{
+  dt_iop_module_t self;
+  dt_develop_t dev;
+  dt_iop_contrastntexture_gui_data_t g;
+  dt_dev_pixelpipe_t pipe;
+  dt_dev_pixelpipe_iop_t piece;
+  dt_lib_t lib;
+  dt_lib_t *saved_lib;
+  dt_iop_roi_t roi_in, roi_out;
+  float *in;
+  float *out;
+} _pick_fixture_t;
+
+#define PICK_SIZE 128
+
+static int _pick_setup(void **state)
+{
+  _pick_fixture_t *f = calloc(1, sizeof(_pick_fixture_t));
+  assert_non_null(f);
+
+  // recursive, as dt_iop_gui_init() makes it
+  dt_pthread_recursive_mutex_init(&f->self.gui_lock);
+  f->self.gui_data = &f->g;
+  f->self.dev = &f->dev;
+  f->dev.gui_attached = TRUE;
+  f->g.details_display = DT_LC_MASK_OFF;
+
+  // no primary sample: the measurement falls back to the whole frame
+  f->saved_lib = darktable.lib;
+  darktable.lib = &f->lib;
+
+  f->pipe.type = DT_DEV_PIXELPIPE_PREVIEW;
+  f->piece.pipe = &f->pipe;
+  f->piece.colors = 4;
+  f->piece.iwidth = f->piece.iheight = PICK_SIZE;
+  f->piece.iscale = 1.0f;
+
+  dt_iop_contrastntexture_params_t p = { 0 };
+  p.gain_coarse = p.gain_medium = p.gain_fine = 0.5f;
+  p.base_detail_level = 5.0f;
+  p.noise_bias = 0.001f;
+  init_pipe(&f->self, &f->pipe, &f->piece);
+  commit_params(&f->self, (dt_iop_params_t *)&p, &f->pipe, &f->piece);
+  f->roi_out = (dt_iop_roi_t){ 0, 0, PICK_SIZE, PICK_SIZE, 1.0f };
+  f->roi_in = f->roi_out;
+  modify_roi_in(&f->self, &f->piece, &f->roi_out, &f->roi_in);
+
+  const size_t n = (size_t)PICK_SIZE * PICK_SIZE;
+  float *const v = dt_alloc_align_float(n);
+  f->in = dt_alloc_align_float(4 * n);
+  f->out = dt_alloc_align_float(4 * n);
+  assert_non_null(v);
+  assert_non_null(f->in);
+  assert_non_null(f->out);
+  _grating(v, PICK_SIZE, 16.0, 0.15);
+  for(size_t k = 0; k < n; k++)
+  {
+    f->in[4 * k] = f->in[4 * k + 1] = f->in[4 * k + 2] = MIDDLE_GREY * exp2f(v[k]);
+    f->in[4 * k + 3] = 1.0f;
+  }
+  dt_free_align(v);
+
+  *state = f;
+  return 0;
+}
+
+static int _pick_teardown(void **state)
+{
+  _pick_fixture_t *f = *state;
+  cleanup_pipe(&f->self, &f->pipe, &f->piece);
+  dt_free_align(f->in);
+  dt_free_align(f->out);
+  darktable.lib = f->saved_lib;
+  dt_pthread_mutex_destroy(&f->self.gui_lock);
+  free(f);
+  return 0;
+}
+
+static void _pick_run(_pick_fixture_t *f)
+{
+  process(&f->self, &f->piece, f->in, f->out, &f->roi_in, &f->roi_out);
+}
+
+// what color_picker_apply() does once the picker has sampled a new box
+static void _pick_arm(_pick_fixture_t *f)
+{
+  dt_iop_area_pick_arm(&f->self, &f->g.pick);
+}
+
+// what process_cl() asks before it hands a run to process()
+static gboolean _pick_pending(_pick_fixture_t *f)
+{
+  return dt_iop_area_pick_pending(&f->self, &f->piece, &f->g.pick, NULL);
+}
+
+// process() skips tiles, but process_cl() has to hand a tiled run over all
+// the same: the device tiling says nothing about whether the host will
+static void test_tiled_run_leaves_pick_pending(void **state)
+{
+  _pick_fixture_t *f = *state;
+  _pick_arm(f);
+
+  f->pipe.tiling = TRUE;
+  _pick_run(f);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_REQUESTED);
+  assert_true(_pick_pending(f));
+
+  f->pipe.tiling = FALSE;
+  _pick_run(f);
+  assert_int_equal(f->g.pick.state, DT_IOP_AREA_PICK_READY);
+  assert_int_equal(f->g.auto_result, CT_AUTO_MEASURED);
+  assert_false(_pick_pending(f));
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -328,6 +445,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_measures_gratings),
     cmocka_unit_test(test_self_similar_stays_fine),
     cmocka_unit_test(test_level_separates_texture_from_coarser),
+    cmocka_unit_test_setup_teardown(test_tiled_run_leaves_pick_pending, _pick_setup, _pick_teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
