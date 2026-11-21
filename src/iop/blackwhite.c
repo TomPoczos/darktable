@@ -92,7 +92,8 @@ typedef struct dt_iop_blackwhite_gui_data_t
   // writes the result back as state 2, but only if auto_request still names
   // the pick it answered, so a drag made meanwhile is never overwritten by a
   // stale result; the preview-pipe-finished signal handler (GUI thread) then
-  // applies auto_params and resets state to 0. every access is under
+  // copies the settings auto_mode owns from auto_params into the params and
+  // resets state to 0. every access is under
   // dt_iop_gui_enter/leave_critical_section.
   int auto_state; // 0: idle, 1: computation requested, 2: result ready to apply
   unsigned auto_request; // bumped by every pick
@@ -864,8 +865,7 @@ static void _auto_chroma_contrast(dt_iop_blackwhite_params_t *const dp,
 // mode decides what gets written: the picker on the color filter toggle sets
 // the filter alone, the one on the chroma contrast slider sets that pair
 // alone, and the combined picker at the top of the module sets everything.
-// whatever is not in mode keeps the value color_picker_apply() seeded dp
-// with, i.e. is left exactly as the user had it.
+// whatever is not in mode keeps the value it was seeded with.
 static void _auto_compute(dt_iop_blackwhite_params_t *const dp,
                           const _bw_region_t *const region,
                           const _bw_auto_mode_t mode,
@@ -928,7 +928,6 @@ void process(dt_iop_module_t *self,
       const int auto_state = g->auto_state;
       const unsigned auto_request = g->auto_request;
       const _bw_auto_mode_t auto_mode = g->auto_mode;
-      dt_iop_blackwhite_params_t auto_params = g->auto_params;
       dt_iop_gui_leave_critical_section(self);
 
       if(auto_state == 1)
@@ -957,11 +956,22 @@ void process(dt_iop_module_t *self,
           region.height = box[3] - box[1];
         }
 
+        // seeded with the settings this run renders with, not with the params
+        // as they were when the pick was made: the strength pick measures
+        // along the blind axis of the filter, and that has to be the filter
+        // in this image
+        dt_iop_blackwhite_params_t auto_params = { .filter = d->filter,
+                                                   .hue = d->hue,
+                                                   .chroma = d->chroma,
+                                                   .chroma_contrast = d->chroma_contrast,
+                                                   .eye_response = d->eye_response,
+                                                   .detail_radius = d->detail_radius };
+
         _auto_compute(&auto_params, &region, auto_mode, work_profile);
 
-        // a newer pick has re-seeded auto_params and asked for a preview run
-        // of its own, and losing focus withdraws the request altogether; in
-        // both cases this result is for nobody
+        // a newer pick has asked for a preview run of its own, and losing
+        // focus withdraws the request altogether; in both cases this result
+        // is for nobody
         dt_iop_gui_enter_critical_section(self);
         if(g->auto_state == 1 && g->auto_request == auto_request)
         {
@@ -1135,6 +1145,29 @@ static gboolean _filter_color_draw(GtkWidget *widget, cairo_t *crf, dt_iop_modul
   return TRUE;
 }
 
+// copy the settings one measurement is responsible for, and only those, from
+// result into p: whatever else is in p is what the user has set since the pick
+// was made, possibly long since if the pick had to wait for an untiled preview
+// run or for the module to be switched back on, and must not be rolled back
+static void _apply_auto_result(dt_iop_blackwhite_params_t *const p,
+                               const dt_iop_blackwhite_params_t *const result,
+                               const _bw_auto_mode_t mode)
+{
+  if(mode & BW_AUTO_FILTER)
+  {
+    p->filter = result->filter;
+    p->hue = result->hue;
+    p->chroma = result->chroma;
+  }
+  if(mode & BW_AUTO_CHROMA_CONTRAST)
+  {
+    p->chroma_contrast = result->chroma_contrast;
+    p->detail_radius = result->detail_radius;
+  }
+  if(mode & BW_AUTO_EYE_RESPONSE)
+    p->eye_response = result->eye_response;
+}
+
 static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *self)
 {
   dt_iop_blackwhite_gui_data_t *g = self->gui_data;
@@ -1146,7 +1179,8 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   if(state != 2) return;
 
   dt_iop_gui_enter_critical_section(self);
-  const dt_iop_blackwhite_params_t dp = g->auto_params;
+  const dt_iop_blackwhite_params_t result = g->auto_params;
+  const _bw_auto_mode_t mode = g->auto_mode;
   g->auto_state = 0;
   dt_iop_gui_leave_critical_section(self);
 
@@ -1155,8 +1189,7 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   // never writes anything back, which is the whole point of that guard -- it
   // normally runs the other way around, syncing widgets to params that have
   // already changed. the param write and the history commit have to happen here.
-  dt_iop_blackwhite_params_t *p = self->params;
-  *p = dp;
+  _apply_auto_result(self->params, &result, mode);
 
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
@@ -1202,9 +1235,6 @@ void color_picker_apply(dt_iop_module_t *self,
   else return;
 
   dt_iop_gui_enter_critical_section(self);
-  // seed with the current settings so the measurement only has to overwrite
-  // what this particular picker derives, and leaves the rest untouched
-  g->auto_params = *(const dt_iop_blackwhite_params_t *)self->params;
   g->auto_mode = mode;
   g->auto_request++;
   g->auto_state = 1;
