@@ -1711,6 +1711,15 @@ static inline void compute_luminance(const float *const restrict in,
   }
 }
 
+// eigf floors avg * pixel at 1e-6 (eigf.h's eigf_blending_no_mask), an
+// absolute level: below a luminance of 1e-3, some 8 EV under middle grey, it
+// stops normalizing the variance, smooths across edges and halos, so it is
+// not exposure-invariant there. it is handed the luminance lifted by 2^8,
+// which puts that floor under the 2^-16 luminance_mask already clamps to. a
+// power of 2 scales every float exactly, so wherever the floor did not bite
+// before the bands come out bit for bit as they did
+#define CT_EIGF_LIFT 256.0f
+
 // the ladder: every band a direct, full-resolution eigf call against the
 // untouched luminance, accumulated as it goes so no band is ever stored
 // (research.md §2.4 option A; see phase0-hybrid-pyramid.md for why this is
@@ -1769,7 +1778,9 @@ static void _decompose_and_accumulate(const float *const restrict lum,
 
   for(int k = 0; k < d->nbands; k++)
   {
-    memcpy(blur, lum, npixels * sizeof(float));
+    DT_OMP_FOR()
+    for(size_t p = 0; p < npixels; p++)
+      blur[p] = lum[p] * CT_EIGF_LIFT;
     fast_eigf_surface_blur(blur, width, height, d->sigma[k], d->feathering[k], d->iterations,
                            DT_GF_BLENDING_LINEAR, 1.0f,
                            0.0f, NORM_MIN, 4.0f);
@@ -1788,7 +1799,7 @@ static void _decompose_and_accumulate(const float *const restrict lum,
     DT_OMP_FOR()
     for(size_t p = 0; p < npixels; p++)
     {
-      const float log_blur = log2f(fmaxf(blur[p], NORM_MIN));
+      const float log_blur = log2f(fmaxf(blur[p] * (1.0f / CT_EIGF_LIFT), NORM_MIN));
       const float b_k = log_lum[p] - log_blur;  // log_lum here holds band (k-1)'s own blur, not the original
       if(is_display) correction[p] = b_k;
       else if(detail_mode) correction[p] += b_k;
@@ -1798,7 +1809,12 @@ static void _decompose_and_accumulate(const float *const restrict lum,
     }
     if(bt) _band_tables_accumulate(bt, k, width, height);
 
-    if(k == d->nbands - 1) memcpy(coarsest, blur, npixels * sizeof(float));
+    if(k == d->nbands - 1)
+    {
+      DT_OMP_FOR()
+      for(size_t p = 0; p < npixels; p++)
+        coarsest[p] = blur[p] * (1.0f / CT_EIGF_LIFT);
+    }
   }
 
   dt_free_align(log_lum);
