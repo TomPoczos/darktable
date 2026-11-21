@@ -88,7 +88,8 @@ typedef struct dt_iop_blackwhite_gui_data_t
 
   // cross-thread hand-off for the area pickers: color_picker_apply() records
   // what the picked area is meant to drive and flips auto_state to 1;
-  // process() measures on a copy when it sees state 1 on the preview pipe and
+  // process() measures on a copy when it sees state 1 on an untiled preview
+  // run (process_cl() hands it every preview run while one is pending) and
   // writes the result back as state 2, but only if auto_request still names
   // the pick it answered, so a drag made meanwhile is never overwritten by a
   // stale result; the preview-pipe-finished signal handler (GUI thread) then
@@ -891,6 +892,44 @@ static void _auto_compute(dt_iop_blackwhite_params_t *const dp,
   if(mode & BW_AUTO_CHROMA_CONTRAST) _auto_chroma_contrast(dp, &m, region, M);
 }
 
+// a pick waiting for this preview run to measure it, and which pick that is
+// (request and mode may be NULL). the measurement needs the pixels on the
+// host, so process_cl() hands every such run to process(), tiled or not:
+// whether the run can serve it is then decided exactly as with OpenCL off.
+static gboolean _auto_pick_pending(dt_iop_module_t *self,
+                                   const dt_dev_pixelpipe_iop_t *const piece,
+                                   unsigned *const request,
+                                   _bw_auto_mode_t *const mode)
+{
+  dt_iop_blackwhite_gui_data_t *g = self->gui_data;
+  if(!g || !self->dev->gui_attached || !dt_pipe_is_preview(piece->pipe))
+    return FALSE;
+
+  dt_iop_gui_enter_critical_section(self);
+  const gboolean pending = g->auto_state == 1;
+  if(request) *request = g->auto_request;
+  if(mode) *mode = g->auto_mode;
+  dt_iop_gui_leave_critical_section(self);
+  return pending;
+}
+
+// hand a finished measurement to the GUI thread, unless it is for nobody: a
+// newer pick has asked for a preview run of its own, or losing focus has
+// withdrawn the request altogether
+static void _auto_pick_publish(dt_iop_module_t *self,
+                               const unsigned request,
+                               const dt_iop_blackwhite_params_t *const result)
+{
+  dt_iop_blackwhite_gui_data_t *g = self->gui_data;
+  dt_iop_gui_enter_critical_section(self);
+  if(g->auto_state == 1 && g->auto_request == request)
+  {
+    g->auto_params = *result;
+    g->auto_state = 2;
+  }
+  dt_iop_gui_leave_critical_section(self);
+}
+
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -917,70 +956,48 @@ void process(dt_iop_module_t *self,
   // an area measurement needs to see a whole, contiguous frame, so skip it
   // while the pipe hands us one tile at a time -- the request simply stays
   // pending and is served by the next untiled preview run.
-  if(self->dev->gui_attached
-     && dt_pipe_is_preview(piece->pipe)
-     && !piece->pipe->tiling)
+  unsigned auto_request = 0;
+  _bw_auto_mode_t auto_mode = BW_AUTO_NONE;
+  if(!piece->pipe->tiling
+     && _auto_pick_pending(self, piece, &auto_request, &auto_mode))
   {
-    dt_iop_blackwhite_gui_data_t *g = self->gui_data;
-    if(g)
+    // the picker hands us a mean over the area, which is nowhere near
+    // enough here (we need a covariance and a variogram over the actual
+    // pixels), so take the box it drew and do the measuring ourselves.
+    // the region defaults to the whole frame, which is also what we fall
+    // back to if the box cannot be mapped into this module's coordinates.
+    _bw_region_t region = { .in = in,
+                            .stride = roi_in->width,
+                            .x0 = 0, .y0 = 0,
+                            .width = roi_in->width, .height = roi_in->height,
+                            .frame_w = roi_in->width, .frame_h = roi_in->height };
+
+    const dt_colorpicker_sample_t *const sample =
+      darktable.lib->proxy.colorpicker.primary_sample;
+    int box[4];
+    if(sample
+       && sample->size == DT_LIB_COLORPICKER_SIZE_BOX
+       && !dt_color_picker_box(self, roi_in, sample, PIXELPIPE_PICKER_INPUT, box))
     {
-      dt_iop_gui_enter_critical_section(self);
-      const int auto_state = g->auto_state;
-      const unsigned auto_request = g->auto_request;
-      const _bw_auto_mode_t auto_mode = g->auto_mode;
-      dt_iop_gui_leave_critical_section(self);
-
-      if(auto_state == 1)
-      {
-        // the picker hands us a mean over the area, which is nowhere near
-        // enough here (we need a covariance and a variogram over the actual
-        // pixels), so take the box it drew and do the measuring ourselves.
-        // the region defaults to the whole frame, which is also what we fall
-        // back to if the box cannot be mapped into this module's coordinates.
-        _bw_region_t region = { .in = in,
-                                .stride = roi_in->width,
-                                .x0 = 0, .y0 = 0,
-                                .width = roi_in->width, .height = roi_in->height,
-                                .frame_w = roi_in->width, .frame_h = roi_in->height };
-
-        const dt_colorpicker_sample_t *const sample =
-          darktable.lib->proxy.colorpicker.primary_sample;
-        int box[4];
-        if(sample
-           && sample->size == DT_LIB_COLORPICKER_SIZE_BOX
-           && !dt_color_picker_box(self, roi_in, sample, PIXELPIPE_PICKER_INPUT, box))
-        {
-          region.x0 = box[0];
-          region.y0 = box[1];
-          region.width = box[2] - box[0];
-          region.height = box[3] - box[1];
-        }
-
-        // seeded with the settings this run renders with, not with the params
-        // as they were when the pick was made: the strength pick measures
-        // along the blind axis of the filter, and that has to be the filter
-        // in this image
-        dt_iop_blackwhite_params_t auto_params = { .filter = d->filter,
-                                                   .hue = d->hue,
-                                                   .chroma = d->chroma,
-                                                   .chroma_contrast = d->chroma_contrast,
-                                                   .eye_response = d->eye_response,
-                                                   .detail_radius = d->detail_radius };
-
-        _auto_compute(&auto_params, &region, auto_mode, work_profile);
-
-        // a newer pick has asked for a preview run of its own, and losing
-        // focus withdraws the request altogether; in both cases this result
-        // is for nobody
-        dt_iop_gui_enter_critical_section(self);
-        if(g->auto_state == 1 && g->auto_request == auto_request)
-        {
-          g->auto_params = auto_params;
-          g->auto_state = 2;
-        }
-        dt_iop_gui_leave_critical_section(self);
-      }
+      region.x0 = box[0];
+      region.y0 = box[1];
+      region.width = box[2] - box[0];
+      region.height = box[3] - box[1];
     }
+
+    // seeded with the settings this run renders with, not with the params
+    // as they were when the pick was made: the strength pick measures
+    // along the blind axis of the filter, and that has to be the filter
+    // in this image
+    dt_iop_blackwhite_params_t auto_params = { .filter = d->filter,
+                                               .hue = d->hue,
+                                               .chroma = d->chroma,
+                                               .chroma_contrast = d->chroma_contrast,
+                                               .eye_response = d->eye_response,
+                                               .detail_radius = d->detail_radius };
+
+    _auto_compute(&auto_params, &region, auto_mode, work_profile);
+    _auto_pick_publish(self, auto_request, &auto_params);
   }
 
   // chroma contrast: put back the color contrast the conversion is blind to.
@@ -1070,6 +1087,14 @@ int process_cl(dt_iop_module_t *self,
   // commit_params() already clears process_cl_ready in that case; belt and
   // braces, since only the CPU path implements the local neighborhood pass
   if(d->chroma_contrast > 0.f)
+    return DT_OPENCL_PROCESS_CL;
+
+  // a pick is measured by process() alone, so hand it this preview run: with
+  // chroma contrast at 0 every run lands here otherwise and the pick would
+  // never be answered. the pipe falls back to the CPU for this module and
+  // run only; inside a tiled run the tiling is abandoned and the CPU decides
+  // afresh whether it needs to tile
+  if(_auto_pick_pending(self, piece, NULL, NULL))
     return DT_OPENCL_PROCESS_CL;
 
   const int devid = piece->pipe->devid;
