@@ -14,6 +14,22 @@ add_cmocka_test(test_rawdenoise
                 SOURCES test_rawdenoise.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
+add_cmocka_test(test_contrastntexture
+                SOURCES test_contrastntexture.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
+add_cmocka_test(test_blackwhite
+                SOURCES test_blackwhite.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
+add_cmocka_test(test_area_pick
+                SOURCES test_area_pick.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
+add_cmocka_test(test_contrastadv
+                SOURCES test_contrastadv.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
 add_cmocka_test(test_colorin_rgb
                 SOURCES test_colorin_rgb.c
                 LINK_LIBRARIES lib_darktable cmocka)
@@ -33,4 +49,8 @@ if(WIN32)
     _copy_required_library(test_colorin_hsm lib_darktable)
     _copy_required_library(test_colorin_rgb lib_darktable)
     _copy_required_library(test_rawdenoise lib_darktable)
+    _copy_required_library(test_contrastntexture lib_darktable)
+    _copy_required_library(test_blackwhite lib_darktable)
+    _copy_required_library(test_area_pick lib_darktable)
+    _copy_required_library(test_contrastadv lib_darktable)
 endif(WIN32)
